@@ -1,19 +1,22 @@
 """
 Interfaz gráfica del compilador de C++ (Tkinter).
 
-Fases: Léxico → Sintáctico → Semántico → Código intermedio → Ejecución.
-Este proyecto implementa Léxico, Sintáctico y Semántico. El semántico está en
-semantico.py y se conecta solo: la interfaz llama a
-    analizar(arbol, tokens) -> dict(errores=[...], simbolos=[...], pasos=[...])
-cuando no hay errores sintácticos y anima sus pasos (la tabla de símbolos se
-llena conforme avanza). Ver LEEME.md.
+Fases: Léxico → Sintáctico → Semántico → Código intermedio → Ensamblador (y ejecución).
+Cada fase está en su propio módulo y se ejecuta solo si la anterior terminó sin errores:
+    lexico.analizar(codigo)                  -> tokens, errores
+    sintactico.analizar(tokens)              -> árbol, errores, pasos
+    semantico.analizar(arbol, tokens)        -> dict(errores, simbolos, pasos)
+    codigo_intermedio.generar(arbol)         -> dict(codigo, texto, temporales, avisos)
+    ensamblador.traducir(intermedio)         -> dict(codigo, texto, bloques, avisos, ejecutable)
+    emulador.ejecutar(texto_asm, entrada)    -> dict(salida, codigo_salida, pasos, traza, error)
+Ver README.md.
 """
 import importlib
 import os
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import lexico
 import sintactico
@@ -46,7 +49,7 @@ TEMAS = {
 BIBLIOTECA = {"std", "cout", "cin", "cerr", "endl", "string", "vector", "map", "set",
               "size_t", "include", "define", "exception", "pair", "printf", "scanf"}
 
-FASES = ["Léxico", "Sintáctico", "Semántico", "Código intermedio", "Ejecución"]
+FASES = ["Léxico", "Sintáctico", "Semántico", "Código intermedio", "Ensamblador"]
 
 
 def elegir_fuente(candidatas, defecto):
@@ -106,6 +109,7 @@ class App:
         # estado de la ejecución
         self.gen = None
         self.pausado = False
+        self.ocupado = False    # True mientras el emulador espera datos de cin
         self.tick_id = None
         self.res = None
         self.fase_actual = -1
@@ -140,7 +144,7 @@ class App:
         izq.pack(side="left")
         self.pinta(tk.Label(izq, text="Compilador de C++", font=self.f_titulo), bg="panel", fg="texto").pack(anchor="w")
         self.pinta(tk.Label(izq, font=self.f_ui,
-                            text="Léxico, sintáctico, semántico, código intermedio y ejecución, paso a paso con retraso ajustable."),
+                            text="Léxico, sintáctico, semántico, código intermedio, ensamblador y ejecución, paso a paso con retraso ajustable."),
                    bg="panel", fg="tenue").pack(anchor="w")
         seg = self.pinta(tk.Frame(cab, highlightthickness=1), bg="panel2", highlightbackground="borde")
         seg.pack(side="right")
@@ -356,24 +360,26 @@ class App:
         self.t_errores.bind("<<TreeviewSelect>>", self.al_elegir_error)
         self.nb.add(fe, text="Errores")
 
-        # Código intermedio: panel de solo lectura donde se muestra el C3D generado.
-        fi = self.pinta(tk.Frame(self.nb), bg="panel")
-        self.t_intermedio = self.pinta(
-            tk.Text(fi, font=self.f_mono, bd=0, highlightthickness=0, padx=12,
-                    pady=10, wrap="none", state="disabled"),
-            bg="editor", fg="texto", selectbackground="sel")
-        si_v = ttk.Scrollbar(fi, orient="vertical", command=self.t_intermedio.yview)
-        si_h = ttk.Scrollbar(fi, orient="horizontal", command=self.t_intermedio.xview)
-        self.t_intermedio.configure(yscrollcommand=si_v.set, xscrollcommand=si_h.set)
-        si_v.pack(side="right", fill="y")
-        si_h.pack(side="bottom", fill="x")
-        self.t_intermedio.pack(fill="both", expand=True)
+        # Código intermedio y ensamblador: paneles de solo lectura.
+        fi, self.t_intermedio = self.panel_texto(self.nb)
         self.nb.add(fi, text="Intermedio")
+        fm, self.t_asm = self.panel_texto(self.nb)
+        self.nb.add(fm, text="Ensamblador")
 
+        # Consola: entrada estándar para cin y salida del programa ejecutado en el emulador.
         fc = self.pinta(tk.Frame(self.nb), bg="panel")
-        self.pinta(tk.Label(fc, text="La ejecución / traducción a ensamblador se integrará en una fase posterior.",
-                            font=self.f_ui), bg="panel", fg="tenue").pack(pady=40)
-        self.nb.add(fc, text="Consola", state="disabled")
+        fila_in = self.pinta(tk.Frame(fc, padx=12, pady=8), bg="panel")
+        fila_in.pack(fill="x")
+        self.pinta(tk.Label(fila_in, text="Entrada (cin):", font=self.f_ui), bg="panel", fg="tenue").pack(side="left")
+        self.entrada = self.pinta(tk.Entry(fila_in, font=self.f_mono, bd=0, highlightthickness=1),
+                                  bg="editor", fg="texto", insertbackground="texto", highlightbackground="borde",
+                                  highlightcolor="acento")
+        self.entrada.pack(side="left", fill="x", expand=True, padx=8, ipady=3)
+        self.pinta(tk.Label(fila_in, text="valores separados por espacios; si faltan, se piden al ejecutar",
+                            font=self.f_peq), bg="panel", fg="tenue").pack(side="left")
+        fco, self.t_consola = self.panel_texto(fc)
+        fco.pack(fill="both", expand=True)
+        self.nb.add(fc, text="Consola")
 
         fb = self.pinta(tk.Frame(self.nb), bg="panel")
         self.bitacora = self.pinta(tk.Text(fb, font=self.f_mono_peq, bd=0, highlightthickness=0, padx=10,
@@ -386,6 +392,26 @@ class App:
         self.nb.add(fb, text="Bitácora")
 
         return f
+
+    def panel_texto(self, padre):
+        """Marco con un Text de solo lectura y barras de desplazamiento."""
+        fr = self.pinta(tk.Frame(padre), bg="panel")
+        tx = self.pinta(tk.Text(fr, font=self.f_mono, bd=0, highlightthickness=0, padx=12,
+                                pady=10, wrap="none", state="disabled"),
+                        bg="editor", fg="texto", selectbackground="sel")
+        sv = ttk.Scrollbar(fr, orient="vertical", command=tx.yview)
+        sh = ttk.Scrollbar(fr, orient="horizontal", command=tx.xview)
+        tx.configure(yscrollcommand=sv.set, xscrollcommand=sh.set)
+        sv.pack(side="right", fill="y")
+        sh.pack(side="bottom", fill="x")
+        tx.pack(fill="both", expand=True)
+        return fr, tx
+
+    def poner_texto(self, tx, texto):
+        tx.configure(state="normal")
+        tx.delete("1.0", "end")
+        tx.insert("1.0", texto)
+        tx.configure(state="disabled")
 
     def atajos(self):
         r = self.root
@@ -454,6 +480,12 @@ class App:
         tx.tag_configure("sel_nodo", background=T["sel"])
         tx.tag_raise("err_linea"); tx.tag_raise("sel_nodo"); tx.tag_raise("err_sub"); tx.tag_raise("actual")
         tx.tag_raise("sel")
+        self.t_asm.tag_configure("actual", background=T["actual_bg"], foreground=T["actual_fg"])
+        self.t_asm.tag_configure("comentario", foreground=T["comentario"])
+        self.t_asm.tag_configure("etiqueta", foreground=T["kw"], font=self.f_mono_b)
+        self.t_asm.tag_raise("actual")
+        self.t_consola.tag_configure("error", foreground=T["err"])
+        self.t_consola.tag_configure("tenue", foreground=T["tenue"])
         self.menu = tk.Menu(self.root, tearoff=0, bg=T["panel"], fg=T["texto"], activebackground=T["sel"],
                             activeforeground=T["texto"], bd=0, font=self.f_ui)
         for i in range(5):
@@ -728,10 +760,10 @@ class App:
         self.bitacora.configure(state="normal")
         self.bitacora.delete("1.0", "end")
         self.bitacora.configure(state="disabled")
-        self.t_intermedio.configure(state="normal")
-        self.t_intermedio.delete("1.0", "end")
-        self.t_intermedio.insert("1.0", "El código intermedio aparecerá aquí después de una compilación sin errores.\n")
-        self.t_intermedio.configure(state="disabled")
+        self.poner_texto(self.t_intermedio, "El código intermedio aparecerá aquí después de una compilación sin errores.\n")
+        self.poner_texto(self.t_asm, "El ensamblador aparecerá aquí después de generar el código intermedio.\n")
+        self.poner_texto(self.t_consola, "La salida del programa aparecerá aquí cuando se ejecute en el emulador.\n")
+        self.t_asm.tag_remove("actual", "1.0", "end")
         for t in ("err_linea", "err_sub", "actual", "sel_nodo"):
             self.texto.tag_remove(t, "1.0", "end")
         subs = ["listo para analizar", "requiere 0 errores léxicos", "requiere 0 errores sintácticos",
@@ -853,7 +885,7 @@ class App:
 
     def avanzar(self):
         """Ejecuta un paso del generador. Devuelve 'paso', 'fase' o None al terminar."""
-        if self.gen is None:
+        if self.gen is None or self.ocupado:
             return None
         try:
             return next(self.gen)
@@ -1083,8 +1115,136 @@ class App:
             self.avanzar_contador(3, 0)
             yield "paso"
         self.set_fase(3, "ok", f"{len(instrucciones)} instrucciones · {ri.get('temporales', 0)} temporales")
-        self.set_fase(4, "bloqueada", "pendiente: traducción a ensamblador / ejecución")
         yield "fase"
+        yield from self.fase_ensamblador(ri)
+
+    def fase_ensamblador(self, ri):
+        """Fase 5: traduce el código intermedio a ensamblador y lo ejecuta en el emulador."""
+        r = self.res
+        ens, emu = self.cargar_modulo("ensamblador"), self.cargar_modulo("emulador")
+        if ens is None or emu is None:
+            self.set_fase(4, "externa", "no se encontró ensamblador.py / emulador.py")
+            return
+        try:
+            ra = ens.traducir(ri)
+        except Exception as ex:
+            self.set_fase(4, "error", "falló la traducción")
+            self.mensaje(f"ensamblador.traducir() lanzó {type(ex).__name__}: {ex}", "error")
+            return
+        r["asm"] = ra
+        self.poner_texto(self.t_asm, ra["texto"])
+        self.colorear_asm()
+        bloques = [b for b in ra["bloques"] if b["asm"]]
+        self.iniciar_fase(4, max(len(bloques), 1), "Traducción a ensamblador")
+        self.nb.select(5)
+        for i, b in enumerate(bloques, 1):
+            self.marcar_asm(b["linea_ini"], b["linea_fin"])
+            resumen = "  ·  ".join(b["asm"][:3]) + ("  …" if len(b["asm"]) > 3 else "")
+            self.proceso("Traducir instrucción", b["tac"], resumen, 0, 0, ["Ensamblador", f"Bloque {i}"])
+            self.mensaje(f"{b['tac']}   →   " + "   ".join(x.split(";")[0].strip() for x in b["asm"]), "info")
+            self.log(f"[Ensamblador] {b['tac']:<34} → {len(b['asm'])} línea(s)")
+            self.avanzar_contador(4, 0)
+            yield "paso"
+        resumen = f"{ra['instrucciones']} instr. · {ra['funciones']} func."
+        if not ra["ejecutable"]:
+            self.t_asm.tag_remove("actual", "1.0", "end")
+            avisos = "\n".join(f"  • {a}" for a in ra["avisos"])
+            self.poner_texto(self.t_consola, "El ensamblador se generó, pero el programa no se puede ejecutar en el "
+                                             "emulador porque usa construcciones que no se traducen:\n\n" + avisos +
+                                             "\n\nEl emulador ejecuta funciones, variables simples, arreglos, punteros, "
+                                             "referencias, ciclos, switch, cin y cout.\n")
+            self.set_fase(4, "externa", f"{resumen} · no ejecutable")
+            for a in ra["avisos"]:
+                self.log(f"[Ensamblador] no se traduce: {a}")
+            yield "fase"
+            return
+
+        # ── ejecución en el emulador ──
+        self.l_titulo_proc.config(text="Ejecución en el emulador")
+        self.proceso("Ensamblar y ejecutar", "programa en ensamblador", "emulador", 0, 0, ["Ejecución"])
+        self.mensaje("Ejecutando el programa en el emulador…", "info")
+        yield "paso"
+
+        def pedir():
+            return simpledialog.askstring("Entrada del programa (cin)",
+                                          "El programa espera datos de entrada.\n"
+                                          "Escribe uno o varios valores separados por espacios:",
+                                          parent=self.root)
+        self.ocupado = True
+        try:
+            rx = emu.ejecutar(ra["texto"], entrada=self.entrada.get(), pedir_entrada=pedir)
+        finally:
+            self.ocupado = False
+        r["ejecucion"] = rx
+        traza = rx["traza"]
+        self.total_pasos = self.paso_actual + len(traza)
+        self.log(f"── Ejecución: {rx['pasos']} instrucciones"
+                 + (f" (se animan las primeras {len(traza)})" if rx["pasos"] > len(traza) else "") + " ──")
+        for k, t in enumerate(traza, 1):
+            self.marcar_asm(t["linea"], t["linea"])
+            regs = t["registros"]
+            txt_regs = "  ".join(f"{n}={self.valor_corto(regs[n])}" for n in ("AX", "BX", "CX", "DX", "SI", "SP", "BP"))
+            self.proceso("Ejecutar instrucción", t["instruccion"].split(";")[0].strip(), txt_regs, 0, 0,
+                         ["Ejecución", f"Instrucción {k}"])
+            salida = t["salida"]
+            self.mensaje(f"Registros: {txt_regs}" + (f"\nSalida: {salida[-200:]}" if salida else ""), "info")
+            self.avanzar_contador(4, 0)
+            yield "paso"
+        self.t_asm.tag_remove("actual", "1.0", "end")
+        self.mostrar_consola(rx)
+        self.nb.select(6)
+        if rx["error"]:
+            self.set_fase(4, "error", f"{resumen} · error al ejecutar")
+            self.mensaje(f"Error de ejecución: {rx['error']}", "error")
+            self.log(f"[Ejecución] ERROR {rx['error']}")
+        else:
+            self.set_fase(4, "ok", f"{resumen} · salida {rx['codigo_salida']}")
+            self.log(f"[Ejecución] terminó con código {rx['codigo_salida']} tras {rx['pasos']} instrucciones")
+        yield "fase"
+
+    @staticmethod
+    def valor_corto(v):
+        if isinstance(v, float):
+            return f"{v:g}"
+        if isinstance(v, str):
+            return repr(v if len(v) <= 12 else v[:11] + "…")
+        return str(v)
+
+    def colorear_asm(self):
+        tx = self.t_asm
+        for k, linea in enumerate(tx.get("1.0", "end-1c").split("\n"), 1):
+            sin = linea.strip()
+            if sin.startswith(";"):
+                tx.tag_add("comentario", f"{k}.0", f"{k}.end")
+            elif sin.endswith(":") or sin.endswith(" PROC") or sin.endswith(" ENDP") or sin in (".data", ".code"):
+                tx.tag_add("etiqueta", f"{k}.0", f"{k}.end")
+            elif ";" in linea and '"' not in linea:
+                tx.tag_add("comentario", f"{k}.{linea.index(';')}", f"{k}.end")
+
+    def marcar_asm(self, ini, fin):
+        tx = self.t_asm
+        tx.tag_remove("actual", "1.0", "end")
+        tx.tag_add("actual", f"{ini}.0", f"{fin}.end")
+        tx.see(f"{fin}.0")
+        tx.see(f"{ini}.0")
+
+    def mostrar_consola(self, rx):
+        tx = self.t_consola
+        tx.configure(state="normal")
+        tx.delete("1.0", "end")
+        tx.insert("end", "$ ./programa\n", "tenue")
+        tx.insert("end", rx["salida"])
+        if rx["salida"] and not rx["salida"].endswith("\n"):
+            tx.insert("end", "\n")
+        tx.insert("end", "\n" + "─" * 60 + "\n", "tenue")
+        if rx["error"]:
+            tx.insert("end", f"Error de ejecución: {rx['error']}\n", "error")
+        else:
+            tx.insert("end", f"El programa terminó con código {rx['codigo_salida']}.\n", "tenue")
+        regs = rx.get("registros") or {}
+        tx.insert("end", f"{rx['pasos']:,} instrucciones ejecutadas · registros finales: "
+                         + "  ".join(f"{n}={self.valor_corto(v)}" for n, v in regs.items()) + "\n", "tenue")
+        tx.configure(state="disabled")
 
     def cargar_modulo(self, nombre):
         if not os.path.exists(os.path.join(DIR, nombre + ".py")):
@@ -1105,12 +1265,29 @@ class App:
             self.t_errores.selection_set("0")
             self.t_errores.focus("0")
         else:
-            self.l_estado.config(text=f"Terminado sin errores · fases completadas: {ult + 1} de 5")
+            self.l_estado.config(text="Compilado sin errores · falló la ejecución" if self.estado_fases[4] == "error"
+                                 else f"Terminado sin errores · fases completadas: {ult + 1} de 5")
             self.proceso("Análisis completo", "EOF", "fin de archivo", 0, 0, ["Programa"])
-            if self.estado_fases[3] == "ok":
+            if self.estado_fases[4] == "ok":
+                self.mensaje("✓ Compilación correcta. El programa se tradujo a ensamblador y se ejecutó en el emulador.", "ok")
+                self.nb.select(6)
+                self.ayuda("En Consola está la salida del programa; en Ensamblador, el código traducido con la "
+                           "instrucción intermedia de la que sale cada bloque; en Intermedio, el código de tres direcciones.")
+            elif self.estado_fases[4] == "error":
+                self.mensaje(f"✗ El programa se tradujo a ensamblador, pero falló al ejecutarse: "
+                             f"{self.res['ejecucion']['error']}", "error")
+                self.nb.select(6)
+                self.ayuda("Es un error en tiempo de ejecución (por ejemplo, división entre cero o recursión infinita). "
+                           "El compilador no lo puede detectar antes de ejecutar.")
+            elif self.estado_fases[4] == "externa" and self.res.get("asm"):
+                self.mensaje("✓ Compilación correcta y ensamblador generado. El programa no se ejecuta porque usa "
+                             "clases, vector u otras construcciones que el emulador no soporta (detalles en Consola).", "ok")
+                self.nb.select(5)
+                self.ayuda("Las partes no traducidas aparecen como NOP ; [no soportado] en el ensamblador.")
+            elif self.estado_fases[3] == "ok":
                 self.mensaje("✓ Compilación correcta. El código intermedio de tres direcciones ya está generado.", "ok")
                 self.nb.select(4)
-                self.ayuda("Aquí puedes revisar y copiar las instrucciones intermedias. La siguiente fase será traducirlas a ensamblador.")
+                self.ayuda("Aquí puedes revisar y copiar las instrucciones intermedias.")
             elif self.estado_fases[2] == "ok":
                 self.mensaje("✓ El código no tiene errores léxicos, sintácticos ni semánticos. "
                              "Revisa la tabla de símbolos generada.", "ok")
@@ -1256,6 +1433,15 @@ class App:
             L.append(f"  {k:>4}  {t.tipo:<14} {t.lexema:<30} {t.linea}:{t.columna}")
         if r["sint"]:
             L += ["", "ÁRBOL SINTÁCTICO", r["sint"].arbol.como_texto()]
+        if r.get("intermedio"):
+            L += ["", "CÓDIGO INTERMEDIO", r["intermedio"].get("texto", "")]
+        if r.get("asm"):
+            L += ["", "ENSAMBLADOR", r["asm"]["texto"]]
+        if r.get("ejecucion"):
+            rx = r["ejecucion"]
+            L += ["", "EJECUCIÓN", rx["salida"],
+                  f"[{rx['pasos']} instrucciones · " + (f"error: {rx['error']}]" if rx["error"]
+                                                        else f"código de salida {rx['codigo_salida']}]")]
         L += ["", "BITÁCORA", self.bitacora.get("1.0", "end")]
         with open(ruta, "w", encoding="utf-8") as f:
             f.write("\n".join(L))
